@@ -2,6 +2,17 @@
 from decimal import Decimal
 import pytest
 from app.modules.document_import.odisha_osbcl import recognized, _financials, _money, _count, _osbcl_rows
+from app.modules.document_import.odisha_osbcl import _validate_line_amount
+
+
+def test_loose_bottles_preserve_printed_amount_without_inventing_unit_rate():
+    _validate_line_amount(51, Decimal('25644.05'), 0, 2, Decimal('4274.01'))
+    _validate_line_amount(52, Decimal('18879.06'), 0, 4, Decimal('6293.02'))
+    _validate_line_amount(1, Decimal('100'), 2, 1, Decimal('210'))
+    with pytest.raises(ValueError, match='does not cover'):
+        _validate_line_amount(1, Decimal('100'), 2, 1, Decimal('200'))
+    with pytest.raises(ValueError, match='disagrees'):
+        _validate_line_amount(1, Decimal('100'), 2, 0, Decimal('210'))
 
 def test_osbcl_profile_is_specific():
     assert recognized("Odisha State Beverages Corporation Ltd\nDELIVERY CHALLAN CUM INVOICE")
@@ -54,3 +65,26 @@ def test_malformed_continuation_grid_fails_closed():
     ]
     with pytest.raises(ValueError, match="unexpected column layout"):
         _osbcl_rows(rows)
+
+
+def test_eight_column_merged_serial_category_and_footer():
+    rows = [
+        ['SlProduct\nNo.Category', 'Item Name', 'Pack Size', 'Rate / Case',
+         'Qty (In Cases)', 'Qty (in loose units)', 'MGER Value (In Rs.)', 'Amount (In Rs.)'],
+        ['1VODKA (IMFL)', 'Vodka', '750ML', '6765.00', '10', '0', '49236.00', '67650.00'],
+        ['', '', '', 'Sub Total', '10', '0', '49236.00', '67650.00'],
+        ['Total LPL : 10', '', '', '', '', '', '', ''],
+    ]
+    result = _osbcl_rows(rows)
+    assert result == [
+        ['1', 'VODKA (IMFL)', 'Vodka', '750ML', '6765.00', '10', '0', '49236.00', '67650.00'],
+        ['', '', '', '', 'Sub Total', '10', '0', '49236.00', '67650.00'],
+    ]
+
+
+def test_nine_column_table_stops_after_printed_product_subtotal():
+    from app.modules.document_import.odisha_osbcl import HEADERS
+    product = ['1', 'WHISKY', 'Whisky', '180ML', '100.00', '1', '0', '50.00', '100.00']
+    subtotal = ['', '', '', '', 'Sub Total', '1', '0', '50.00', '100.00']
+    assert _osbcl_rows([list(HEADERS), product, subtotal,
+                        ['Total LPL : 134.73', '', '', '', '', '', '', '', '']]) == [product, subtotal]
