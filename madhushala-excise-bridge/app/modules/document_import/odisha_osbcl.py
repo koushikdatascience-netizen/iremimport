@@ -45,6 +45,18 @@ def _capture(text: str, expr: str) -> str:
     return match.group(1).strip()
 
 
+def _validate_line_amount(serial: int, rate: Decimal, cases: int, loose: int, amount: Decimal) -> None:
+    # Rate / Case cannot price loose bottles without a printed packing/unit
+    # rate. Preserve the explicit loose count and printed amount; the complete
+    # invoice must still reconcile all quantities, MGER, amounts and taxes.
+    # Never infer packing or substitute a calculated amount for source evidence.
+    case_amount = rate * cases
+    if not loose and case_amount != amount:
+        raise ValueError(f"Odisha row {serial} printed amount disagrees with rate and cases")
+    if loose and (amount <= case_amount or rate <= 0):
+        raise ValueError(f"Odisha row {serial} printed amount does not cover its cases and loose units")
+
+
 def _osbcl_rows(rows: list[list[str]]) -> list[list[str]] | None:
     """Return canonical nine-column rows for either printed OSBCL grid layout.
 
@@ -55,7 +67,27 @@ def _osbcl_rows(rows: list[list[str]]) -> list[list[str]] | None:
     if not rows:
         return None
     if len(rows[0]) == 9 and tuple(_key(x) for x in rows[0]) == HEADERS:
-        return rows[1:]
+        products = []
+        for row in rows[1:]:
+            products.append(row)
+            if len(row) == 9 and _key(row[4]) == 'subtotal':
+                break  # Ruled summary/footer rows may share this table.
+        return products
+    if (len(rows[0]) == 8 and _key(rows[0][0]).startswith('slproductno')
+            and _key(rows[0][0]).endswith('category')
+            and tuple(_key(x) for x in rows[0][1:]) == HEADERS[2:]):
+        normalized = []
+        for row in rows[1:]:
+            if len(row) != 8:
+                raise ValueError('Odisha merged table has unexpected column layout')
+            if _key(row[3]) == 'subtotal':
+                normalized.append(['', '', '', '', *row[3:]])
+                break
+            match = re.fullmatch(r'\s*(\d{1,3})\s*(.+?)\s*', row[0])
+            if not match:
+                raise ValueError('Odisha merged table contains an unrecognized product row')
+            normalized.append([match.group(1), match.group(2), *row[1:]])
+        return normalized
     if len(rows[0]) != 10:
         return None
     header = [_key(x) for x in rows[0]]
@@ -164,12 +196,7 @@ def extract_osbcl(document, page_texts=None) -> tuple[ExtractedDocument, dict[st
                 mger, amount = _money(row[7]), _money(row[8])
                 if cases + loose <= 0:
                     raise ValueError(f"Zero Odisha quantity at row {serial}")
-                # The printed amount equals case_rate × cases in supplied
-                # fixtures; a loose-unit purchase requires a confirmed rate.
-                if loose and rate * cases != amount:
-                    raise ValueError(f"Odisha row {serial} has loose units without verified unit rate")
-                if not loose and rate * cases != amount:
-                    raise ValueError(f"Odisha row {serial} printed amount disagrees with rate and cases")
+                _validate_line_amount(serial, rate, cases, loose, amount)
                 serials.append(serial)
                 cases_total += cases
                 loose_total += loose
