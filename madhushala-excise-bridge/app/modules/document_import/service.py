@@ -991,6 +991,8 @@ class DocumentImportService:
                     "roundedOff": financials.get("roundOff", financials.get("roundedOff")),
                     "totalAmount": financials.get("grossAmount", financials.get("subtotal")),
                     "totalNet": financials.get("netAmount", financials.get("grandTotal", financials.get("total"))),
+                    "subTotal": financials.get("financialSummarySubtotal", financials.get("subtotal")),
+                    "sourceFinancials": financials,
                 }
             return {
                 "taxes": {

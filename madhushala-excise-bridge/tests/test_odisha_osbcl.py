@@ -88,3 +88,77 @@ def test_nine_column_table_stops_after_printed_product_subtotal():
     subtotal = ['', '', '', '', 'Sub Total', '1', '0', '50.00', '100.00']
     assert _osbcl_rows([list(HEADERS), product, subtotal,
                         ['Total LPL : 134.73', '', '', '', '', '', '', '', '']]) == [product, subtotal]
+
+
+def test_merged_serial_may_be_between_category_lines():
+    from app.modules.document_import.odisha_osbcl import _split_serial_category
+    assert _split_serial_category('WHISKY\n85\n(IMFL)') == ('85', 'WHISKY (IMFL)')
+    assert _split_serial_category('85WHISKY (IMFL)') == ('85', 'WHISKY (IMFL)')
+    assert _split_serial_category('WHISKY\n85\n86\n(IMFL)') is None
+
+
+def test_layouts_with_verified_blank_spacers():
+    from app.modules.document_import.odisha_osbcl import HEADERS
+    product = ['1', 'WHISKY', 'Whisky', '180ML', '100.00', '1', '0', '50.00', '100.00']
+    subtotal = ['', '', '', '', 'Sub Total', '1', '0', '50.00', '100.00']
+    outer = [['', *row, ''] for row in (list(HEADERS), product, subtotal)]
+    assert _osbcl_rows(outer) == [product, subtotal]
+    outer[1][0] = 'unexpected'
+    with pytest.raises(ValueError, match='spacer'):
+        _osbcl_rows(outer)
+    merged = [
+        ['SlProductNo.Category', '', *list(HEADERS[2:])],
+        ['1WHISKY', 'Whisky', '', *product[3:]],
+        subtotal,
+    ]
+    assert _osbcl_rows(merged) == [product, subtotal]
+
+
+@pytest.mark.parametrize('bad_tax', [False, True])
+def test_summary_subtotal_is_authoritative_and_both_values_survive(monkeypatch, bad_tax):
+    from types import SimpleNamespace
+    from app.modules.document_import import pdf_extractor as pe
+    from app.modules.document_import.odisha_osbcl import extract_osbcl, HEADERS
+    from app.modules.document_import.service import DocumentImportService
+    import json
+    text = '''Odisha State Beverages Corporation Ltd
+Delivery Challan Cum Invoice
+Invoice No.: INV(SAM) / 2026-2027 / 123
+Invoice Date: 02/07/2026
+Token No.: OD-TEST
+Depot Name: TEST
+Retailer Code: 1967
+Item Name Qty In Cases Qty In Loose Units
+Sub
+Total
+99.98
+VAT
+10.00
+TCS
+1.00
+Total
+110.98
+'''
+    if bad_tax:
+        text = text.replace('110.98', '111.98')
+    rows = [list(HEADERS), ['1', 'WHISKY', 'Test Whisky', '750ML', '100.00', '1', '0', '50.00', '100.00'],
+            ['', '', '', '', 'Sub Total', '1', '0', '50.00', '100.00']]
+    table = SimpleNamespace(rows=[SimpleNamespace(cells=row) for row in rows])
+    page = SimpleNamespace(get_text=lambda mode: text, find_tables=lambda: SimpleNamespace(tables=[table]))
+    monkeypatch.setattr(pe, '_horizontal_page_chars', lambda page: [])
+    monkeypatch.setattr(pe, '_horizontal_cell_text', lambda cell, *args: cell)
+    if bad_tax:
+        with pytest.raises(ValueError, match='grand total'):
+            extract_osbcl([page])
+        return
+    doc, meta = extract_osbcl([page])
+    financials = doc.invoiceFinancials
+    assert financials['subtotal'] == financials['financialSummarySubtotal'] == '99.98'
+    assert financials['printedTableSubtotal'] == financials['itemAmountSum'] == '100.00'
+    assert financials['subtotalDifference'] == '-0.02'
+    assert doc.items[0].invoiceAmount == '100.00'
+    service = DocumentImportService(None)
+    monkeypatch.setattr(service, 'get_items', lambda *args: [{'raw_data_json': json.dumps({'sourceState': 'ODISHA', 'invoiceFinancials': financials})}])
+    handoff = service.get_invoice_financials({}, 'job')
+    assert handoff['subTotal'] == handoff['totalAmount'] == '99.98'
+    assert handoff['sourceFinancials']['itemAmountSum'] == '100.00'
