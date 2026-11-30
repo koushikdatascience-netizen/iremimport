@@ -66,6 +66,27 @@ def _osbcl_rows(rows: list[list[str]]) -> list[list[str]] | None:
     """
     if not rows:
         return None
+    # Some pages detect blank outer columns around the standard product grid.
+    if (len(rows[0]) == 11 and not _key(rows[0][0]) and not _key(rows[0][-1])
+            and tuple(_key(x) for x in rows[0][1:-1]) == HEADERS):
+        if any(len(row) != 11 or row[0].strip() or row[-1].strip() for row in rows[1:]):
+            raise ValueError('Odisha outer spacer columns contain unexpected data')
+        return _osbcl_rows([row[1:-1] for row in rows])
+    # A merged serial/category cell can leave a blank cell beneath Item Name.
+    if (len(rows[0]) == 9 and _key(rows[0][0]).startswith('slproductno')
+            and _key(rows[0][0]).endswith('category') and not _key(rows[0][1])
+            and tuple(_key(x) for x in rows[0][2:]) == HEADERS[2:]):
+        normalized = [[rows[0][0], *rows[0][2:]]]
+        for row in rows[1:]:
+            if len(row) != 9:
+                raise ValueError('Odisha merged spacer table has unexpected column layout')
+            if _key(row[4]) == 'subtotal':
+                normalized.append(['', '', '', *row[4:]])
+                break
+            if row[2].strip():
+                raise ValueError('Odisha merged item spacer contains unexpected data')
+            normalized.append([row[0], row[1], *row[3:]])
+        return _osbcl_rows(normalized)
     if len(rows[0]) == 9 and tuple(_key(x) for x in rows[0]) == HEADERS:
         products = []
         for row in rows[1:]:
@@ -83,10 +104,10 @@ def _osbcl_rows(rows: list[list[str]]) -> list[list[str]] | None:
             if _key(row[3]) == 'subtotal':
                 normalized.append(['', '', '', '', *row[3:]])
                 break
-            match = re.fullmatch(r'\s*(\d{1,3})\s*(.+?)\s*', row[0])
-            if not match:
+            serial_category = _split_serial_category(row[0])
+            if serial_category is None:
                 raise ValueError('Odisha merged table contains an unrecognized product row')
-            normalized.append([match.group(1), match.group(2), *row[1:]])
+            normalized.append([*serial_category, *row[1:]])
         return normalized
     if len(rows[0]) != 10:
         return None
@@ -121,15 +142,30 @@ def _osbcl_rows(rows: list[list[str]]) -> list[list[str]] | None:
     return normalized
 
 
+def _split_serial_category(value: str) -> tuple[str, str] | None:
+    # Reading order may put the standalone serial between category lines.
+    lines = [line.strip() for line in str(value).splitlines() if line.strip()]
+    numbers = [line for line in lines if re.fullmatch(r'\d{1,3}', line)]
+    if len(numbers) == 1:
+        category = ' '.join(line for line in lines if line != numbers[0])
+        return (numbers[0], category) if category else None
+    match = re.fullmatch(r'\s*(\d{1,3})\s*(.+?)\s*', value, re.S)
+    return (match.group(1), ' '.join(match.group(2).split())) if match else None
+
+
 def _financials(text: str) -> dict[str, Decimal]:
     # Total summary is printed after the product grid. Match the LABEL then
     # the immediately following amount, not a product-row field.
     def value(label: str):
-        matches = re.findall(rf"(?m)^\s*{label}\s*\n\s*([\d,]+\.\d{{2}})\s*$", text, re.I)
+        source = text
+        if label == 'Total':
+            # A wrapped Sub / Total label must not also become a grand total.
+            source = re.sub(r'(?im)^\s*Sub\s+Total\s*\n\s*[\d,]+\.\d{2}\s*$', '', source)
+        matches = re.findall(rf"(?m)^\s*{label}\s*\n\s*([\d,]+\.\d{{2}})\s*$", source, re.I)
         if not matches or len(set(matches)) != 1:
             raise ValueError(f"Missing or conflicting Odisha total: {label}")
         return _money(matches[0])
-    return {"subtotal": value("Sub Total"), "vat": value("VAT"),
+    return {"subtotal": value(r"Sub\s+Total"), "vat": value("VAT"),
             "tcs": value("TCS"), "total": value("Total")}
 
 
@@ -220,8 +256,9 @@ def extract_osbcl(document, page_texts=None) -> tuple[ExtractedDocument, dict[st
         or reported["mger"] != mger_total or reported["amount"] != amount_total):
         raise ValueError("Odisha product totals do not match printed table subtotal")
     financials = _financials("\n".join(page_texts))
-    if amount_total != financials["subtotal"]:
-        raise ValueError("Odisha printed invoice subtotal mismatch")
+    # Financial-summary subtotal is authoritative per the purchase contract.
+    # Preserve the independently reconciled table subtotal and item sum too;
+    # never redistribute their difference across source item amounts.
     if financials["subtotal"] + financials["vat"] + financials["tcs"] != financials["total"]:
         raise ValueError("Odisha invoice VAT/TCS/grand total do not reconcile")
 
@@ -237,6 +274,11 @@ def extract_osbcl(document, page_texts=None) -> tuple[ExtractedDocument, dict[st
             **{key:str(value) for key,value in financials.items()},
             "mger":str(mger_total), "grandTotal":str(financials["total"]),
             "grossAmount":str(financials["subtotal"]), "netAmount":str(financials["total"]),
+            "financialSummarySubtotal":str(financials["subtotal"]),
+            "printedTableSubtotal":str(reported["amount"]),
+            "itemAmountSum":str(amount_total),
+            "subtotalDifference":str(financials["subtotal"] - amount_total),
+            "subtotalAuthority":"financial_summary",
             "roundOff":None, "taxes":{"vat":str(financials["vat"]), "tcs":str(financials["tcs"])},
         },
     }
